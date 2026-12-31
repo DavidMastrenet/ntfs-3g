@@ -811,6 +811,45 @@ static void apply_umask(struct stat *stbuf)
 
 #endif /* DISABLE_PLUGINS */
 
+/*
+ *		Check whether an inode carries a Windows Cloud Files reparse tag
+ *	(IO_REPARSE_TAG_CLOUD..CLOUD_F: 0x9000001A..0x9000F01A, e.g. OneDrive,
+ *	iCloud Drive, BaiduNetdisk) whose content is locally available.
+ *	Synced directories and locally hydrated files are ordinary NTFS
+ *	directories/files and can be accessed transparently rather than exposed
+ *	as broken symlinks. Dehydrated cloud-only file placeholders (marked
+ *	FILE_ATTR_OFFLINE or FILE_ATTR_RECALL_ON_DATA_ACCESS) are left to the
+ *	reparse-point / plugin path so sparse placeholder data is not misread.
+ */
+static BOOL ntfs_is_cloud_reparse(ntfs_inode *ni)
+{
+	s64 attr_size = 0;
+	REPARSE_POINT *reparse;
+	BOOL is_cloud = FALSE;
+
+	if (!ni || !(ni->flags & FILE_ATTR_REPARSE_POINT))
+		return FALSE;
+	if (!(ni->mrec->flags & MFT_RECORD_IS_DIRECTORY)
+	    && (ni->flags & (FILE_ATTR_OFFLINE
+			     | const_cpu_to_le32(0x00400000))))
+		return FALSE;
+	reparse = (REPARSE_POINT *)ntfs_attr_readall(ni, AT_REPARSE_POINT,
+				(ntfschar *)NULL, 0, &attr_size);
+	if (reparse && attr_size >= (s64)sizeof(reparse->reparse_tag)) {
+		if ((reparse->reparse_tag & IO_REPARSE_PLUGIN_SELECT)
+		    == IO_REPARSE_TAG_CLOUD)
+			is_cloud = TRUE;
+	}
+	ntfs_free(reparse);
+	return is_cloud;
+}
+
+static BOOL ntfs_is_opaque_reparse(ntfs_inode *ni)
+{
+	return (ni && (ni->flags & FILE_ATTR_REPARSE_POINT)
+		&& !ntfs_is_cloud_reparse(ni));
+}
+
 #if FUSE_VERSION >= 30
 static int ntfs_fuse_getattr(const char *org_path, struct stat *stbuf,
 		struct fuse_file_info *fi __attribute__((unused)))
@@ -851,13 +890,13 @@ static int ntfs_fuse_getattr(const char *org_path, struct stat *stbuf)
 #endif
 	stbuf->st_nlink = le16_to_cpu(ni->mrec->link_count);
 	if (ctx->posix_nlink
-	    && !(ni->flags & FILE_ATTR_REPARSE_POINT))
+	    && !ntfs_is_opaque_reparse(ni))
 		stbuf->st_nlink = ntfs_dir_link_cnt(ni);
 
 	if (((ni->mrec->flags & MFT_RECORD_IS_DIRECTORY)
-		|| (ni->flags & FILE_ATTR_REPARSE_POINT))
+		|| ntfs_is_opaque_reparse(ni))
 	    && !stream_name_len) {
-		if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+		if (ntfs_is_opaque_reparse(ni)) {
 #ifndef DISABLE_PLUGINS
 			const plugin_operations_t *ops;
 			REPARSE_POINT *reparse;
@@ -1170,7 +1209,7 @@ static int ntfs_fuse_readlink(const char *org_path, char *buf, size_t buf_size)
 		/*
 		 * Reparse point : analyze as a junction point
 		 */
-	if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+	if (ntfs_is_opaque_reparse(ni)) {
 #ifndef DISABLE_PLUGINS
 		char *gotlink;
 		const plugin_operations_t *ops;
@@ -1294,9 +1333,7 @@ static int ntfs_fuse_filler(ntfs_fuse_fill_context_t *fill_ctx,
 		return 0;
 	} else {
 		struct stat st = { .st_ino = MREF(mref) };
-#ifndef DISABLE_PLUGINS
 		ntfs_inode *ni;
-#endif /* DISABLE_PLUGINS */
 
 		switch (dt_type) {
 		case NTFS_DT_DIR :
@@ -1319,10 +1356,15 @@ static int ntfs_fuse_filler(ntfs_fuse_fill_context_t *fill_ctx,
 			break;
 		case NTFS_DT_REPARSE :
 			st.st_mode = S_IFLNK | 0777; /* default */
+			ni = ntfs_inode_open(ctx->vol, mref);
+			if (ni && ntfs_is_cloud_reparse(ni)) {
+				st.st_mode = (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY)
+					? (S_IFDIR | (0777 & ~ctx->dmask))
+					: (S_IFREG | (0777 & ~ctx->fmask));
+			}
 #ifndef DISABLE_PLUGINS
 			/* get emulated type from plugin if available */
-			ni = ntfs_inode_open(ctx->vol, mref);
-			if (ni && (ni->flags & FILE_ATTR_REPARSE_POINT)) {
+			else if (ni && (ni->flags & FILE_ATTR_REPARSE_POINT)) {
 				const plugin_operations_t *ops;
 				REPARSE_POINT *reparse;
 				int res;
@@ -1333,9 +1375,9 @@ static int ntfs_fuse_filler(ntfs_fuse_fill_context_t *fill_ctx,
 				else
 					st.st_mode = S_IFLNK;
 			}
+#endif /* DISABLE_PLUGINS */
 			if (ni)
 				ntfs_inode_close(ni);
-#endif /* DISABLE_PLUGINS */
 			break;
 		default : /* unexpected types shown as plain files */
 		case NTFS_DT_REG :
@@ -1422,7 +1464,7 @@ static int ntfs_fuse_opendir(const char *path,
 						ni,accesstype))
 				res = -EACCES;
 		}
-		if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+		if (ntfs_is_opaque_reparse(ni)) {
 #ifndef DISABLE_PLUGINS
 			const plugin_operations_t *ops;
 			REPARSE_POINT *reparse;
@@ -1464,7 +1506,7 @@ static int ntfs_fuse_readdir(const char *path, void *buf,
 	if (!ni)
 		return -errno;
 
-	if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+	if (ntfs_is_opaque_reparse(ni)) {
 #ifndef DISABLE_PLUGINS
 		const plugin_operations_t *ops;
 		REPARSE_POINT *reparse;
@@ -1508,7 +1550,7 @@ static int ntfs_fuse_open(const char *org_path,
 		return stream_name_len;
 	ni = ntfs_pathname_to_inode(ctx->vol, NULL, path);
 	if (ni) {
-		if (!(ni->flags & FILE_ATTR_REPARSE_POINT)) {
+		if (!ntfs_is_opaque_reparse(ni)) {
 			na = ntfs_attr_open(ni, AT_DATA, stream_name, stream_name_len);
 			if (!na) {
 				res = -errno;
@@ -1540,7 +1582,7 @@ static int ntfs_fuse_open(const char *org_path,
 				res = -EACCES;
 		}
 #endif
-		if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+		if (ntfs_is_opaque_reparse(ni)) {
 #ifndef DISABLE_PLUGINS
 			const plugin_operations_t *ops;
 			REPARSE_POINT *reparse;
@@ -1617,7 +1659,7 @@ static int ntfs_fuse_read(const char *org_path, char *buf, size_t size,
 		res = -errno;
 		goto exit;
 	}
-	if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+	if (ntfs_is_opaque_reparse(ni)) {
 #ifndef DISABLE_PLUGINS
 		const plugin_operations_t *ops;
 		REPARSE_POINT *reparse;
@@ -1705,7 +1747,7 @@ static int ntfs_fuse_write(const char *org_path, const char *buf, size_t size,
 		res = -errno;
 		goto exit;
 	}
-	if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+	if (ntfs_is_opaque_reparse(ni)) {
 #ifndef DISABLE_PLUGINS
 		const plugin_operations_t *ops;
 		REPARSE_POINT *reparse;
@@ -1791,7 +1833,7 @@ static int ntfs_fuse_release(const char *org_path,
 		res = -errno;
 		goto exit;
 	}
-	if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+	if (ntfs_is_opaque_reparse(ni)) {
 #ifndef DISABLE_PLUGINS
 		const plugin_operations_t *ops;
 		REPARSE_POINT *reparse;
@@ -1873,7 +1915,7 @@ static int ntfs_fuse_trunc(const char *org_path, off_t size,
 		goto exit;
 	}
 
-	if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+	if (ntfs_is_opaque_reparse(ni)) {
 #ifndef DISABLE_PLUGINS
 		const plugin_operations_t *ops;
 		REPARSE_POINT *reparse;
@@ -2211,7 +2253,7 @@ static int ntfs_fuse_create(const char *org_path, mode_t typemode, dev_t dev,
 					perm & ~security.umask, S_ISDIR(type));
 #endif
 		/* Create object specified in @type. */
-		if (dir_ni->flags & FILE_ATTR_REPARSE_POINT) {
+		if (ntfs_is_opaque_reparse(dir_ni)) {
 #ifndef DISABLE_PLUGINS
 			const plugin_operations_t *ops;
 			REPARSE_POINT *reparse;
@@ -2477,7 +2519,7 @@ static int ntfs_fuse_link(const char *old_path, const char *new_path)
 	else
 #endif
 	{
-		if (dir_ni->flags & FILE_ATTR_REPARSE_POINT) {
+		if (ntfs_is_opaque_reparse(dir_ni)) {
 #ifndef DISABLE_PLUGINS
 			const plugin_operations_t *ops;
 			REPARSE_POINT *reparse;
@@ -2566,7 +2608,7 @@ static int ntfs_fuse_rm(const char *org_path)
 	    || ntfs_allowed_dir_access(&security, org_path, dir_ni, ni,
 				   S_IEXEC + S_IWRITE + S_ISVTX)) {
 #endif
-		if (dir_ni->flags & FILE_ATTR_REPARSE_POINT) {
+		if (ntfs_is_opaque_reparse(dir_ni)) {
 #ifndef DISABLE_PLUGINS
 			const plugin_operations_t *ops;
 			REPARSE_POINT *reparse;
